@@ -4163,30 +4163,7 @@ class NexusApp {
             return;
           }
 
-          let targetProd = null;
-          // Prioridad 1: Coincidencia exacta por SKU/código especificado por el usuario
-          if (prodSku) {
-            targetProd = (this.data.products || []).find(p => 
-              (p.sku && p.sku.toLowerCase().trim() === prodSku.toLowerCase().trim()) ||
-              (p.code && p.code.toLowerCase().trim() === prodSku.toLowerCase().trim())
-            );
-          }
-          // Si el usuario ingresó un SKU explícito y no existió en el catálogo, es un producto nuevo.
-          // NO se debe secuestrar ni sumarle el stock a otro producto existente que tenga diferente SKU
-          // solo porque coincida el nombre o el ID oculto sugerido por el autocompletado.
-          if (!targetProd && !prodSku) {
-            // Prioridad 2: ID del producto explícitamente seleccionado del autocompletado
-            if (prodId) {
-              targetProd = (this.data.products || []).find(p => p.id === prodId);
-            }
-            // Prioridad 3: Solo vincular por nombre si existe un único producto con ese nombre exacto
-            if (!targetProd && prodName) {
-              const nameMatches = (this.data.products || []).filter(p => p.name && p.name.toLowerCase().trim() === prodName.toLowerCase().trim());
-              if (nameMatches.length === 1) {
-                targetProd = nameMatches[0];
-              }
-            }
-          }
+          let targetProd = this.findPurchaseTargetProduct({ prodSku, prodId, prodName });
 
           if (targetProd && (Number(targetProd.stock) || 0) > 0) {
             const existingMeasure = targetProd.measureType || 'Pesaje';
@@ -4196,7 +4173,8 @@ class NexusApp {
             }
           }
 
-          if (!targetProd) {
+          const isNewProd = !targetProd;
+          if (isNewProd) {
             const newProdId = this.generateUniqueProductId();
             const newSku = prodSku || `SKU-${Date.now().toString().slice(-4)}`;
             targetProd = {
@@ -4239,26 +4217,26 @@ class NexusApp {
             }
           }
 
-          // Si la categoría es de extras/manillas, no suma gramos de metal a la categoría ni a inventario
-          const totalGramsAdded = isExtras 
-            ? 0 
-            : (isPesaje ? quantity : (productGrams > 0 ? Math.round(quantity * productGrams * 100) / 100 : 0));
-          // En joyería fina, si el lote tiene gramaje, el costo unitario ingresado corresponde al gramo ($/g)
-          const totalCost = totalGramsAdded > 0 ? Math.round(totalGramsAdded * unitCost) : Math.round(quantity * unitCost);
+          const costCalc = this.calculateWeightedPurchaseCost(
+            isNewProd ? null : targetProd,
+            { quantity, unitCost, productGrams, isPesaje, isExtras }
+          );
+          const totalGramsAdded = costCalc.totalGramsAdded;
+          const totalCost = costCalc.addedTotalCost;
 
-          // 1. Actualizar producto en inventario numéricamente seguro
-          const currentStock = this.parseCleanNumber(targetProd.stock, true) || 0;
-          targetProd.stock = Math.round((currentStock + quantity) * 10000) / 10000;
-          const previousCost = targetProd.cost !== undefined ? targetProd.cost : unitCost;
+          // 1. Actualizar producto en inventario numéricamente seguro con Costo Promedio Ponderado
+          const previousCost = targetProd.cost !== undefined ? Number(targetProd.cost) : unitCost;
+          const previousPieceWeight = targetProd.pieceWeight !== undefined ? Number(targetProd.pieceWeight) : (Number(targetProd.weight) || 0);
+          targetProd.stock = costCalc.newStock;
           if (unitCost > 0) {
-            targetProd.cost = unitCost;
+            targetProd.cost = costCalc.weightedCost;
           }
           if (prodSku && !targetProd.sku) {
             targetProd.sku = prodSku;
           }
           if (isUnidades && productGrams > 0) {
-            targetProd.pieceWeight = productGrams;
-            targetProd.weight = productGrams;
+            targetProd.pieceWeight = costCalc.newPieceWeight;
+            targetProd.weight = costCalc.newPieceWeight;
           }
 
           const minStock = targetProd.minStock !== undefined ? targetProd.minStock : (isUnidades ? 2 : 0.5);
@@ -4313,6 +4291,8 @@ class NexusApp {
             itemsCount: isUnidades ? quantity : 1,
             unitCost: unitCost,
             previousProductCost: previousCost,
+            previousProductPieceWeight: previousPieceWeight,
+            weightedProductCost: targetProd.cost,
             productGrams: productGrams,
             totalGrams: totalGramsAdded,
             total: totalCost,
@@ -4875,9 +4855,103 @@ class NexusApp {
     this.updatePurchaseCalculations();
   }
 
+  /**
+   * Busca el producto existente al que impactará la orden de compra siguiendo el orden de prioridad:
+   * 1) SKU/Código exacto; si hay SKU escrito y no existe, no vincula por nombre.
+   * 2) ID explícito (si no hay SKU); 3) Coincidencia única por nombre exacto.
+   */
+  findPurchaseTargetProduct({ prodSku = '', prodId = '', prodName = '' } = {}) {
+    const skuNorm = String(prodSku || '').toLowerCase().trim();
+    const products = this.data?.products || [];
+    if (skuNorm) {
+      return products.find(p =>
+        (p.sku && p.sku.toLowerCase().trim() === skuNorm) ||
+        (p.code && p.code.toLowerCase().trim() === skuNorm)
+      ) || null;
+    }
+    if (prodId) {
+      const byId = products.find(p => p.id === prodId);
+      if (byId) return byId;
+    }
+    const nameNorm = String(prodName || '').toLowerCase().trim();
+    if (nameNorm) {
+      const nameMatches = products.filter(p => p.name && p.name.toLowerCase().trim() === nameNorm);
+      if (nameMatches.length === 1) return nameMatches[0];
+    }
+    return null;
+  }
+
+  /**
+   * Calcula el Costo Promedio Ponderado contable de un producto al ingresar una orden de compra.
+   * Si ya existen existencias y costo previo (> 0), promedia el valor anterior con el lote nuevo;
+   * si está agotado, sin costo previo o es nuevo, toma directamente el costo de la orden.
+   */
+  calculateWeightedPurchaseCost(targetProd, { quantity = 0, unitCost = 0, productGrams = 0, isPesaje = true, isExtras = false } = {}) {
+    const isUnidades = !isPesaje;
+    const totalGramsAdded = isExtras
+      ? 0
+      : (isPesaje ? quantity : (productGrams > 0 ? Math.round(quantity * productGrams * 100) / 100 : 0));
+    const addedTotalCost = totalGramsAdded > 0
+      ? Math.round(totalGramsAdded * unitCost)
+      : Math.round(quantity * unitCost);
+
+    const prevStock = targetProd ? Math.max(0, this.parseCleanNumber(targetProd.stock, true) || 0) : 0;
+    const prevCost = targetProd && targetProd.cost !== undefined
+      ? (parseFloat(String(targetProd.cost).replace(',', '.')) || 0)
+      : 0;
+    const prevGrams = targetProd ? Math.max(0, this.getGramsFromProduct(targetProd) || 0) : 0;
+    const prevTotalValue = (targetProd && prevStock > 0 && prevCost > 0)
+      ? (this.getProductTotalCost(targetProd) || 0)
+      : 0;
+
+    const newStock = Math.round((prevStock + quantity) * 10000) / 10000;
+    const isGramsBasis = !isExtras && (totalGramsAdded > 0 || prevGrams > 0);
+    const newTotalGrams = isGramsBasis ? Math.round((prevGrams + totalGramsAdded) * 100) / 100 : 0;
+    const unitSuffix = isGramsBasis ? '/g' : '/u.';
+
+    let newPieceWeight = targetProd
+      ? (parseFloat(String(targetProd.pieceWeight !== undefined ? targetProd.pieceWeight : (targetProd.weight || 0)).replace(',', '.')) || 0)
+      : 0;
+    if (isUnidades && !isExtras && productGrams > 0) {
+      if (prevStock > 0 && prevGrams > 0 && newStock > 0) {
+        newPieceWeight = Math.round(((prevGrams + totalGramsAdded) / newStock) * 1000) / 1000;
+      } else {
+        newPieceWeight = productGrams;
+      }
+    }
+
+    let weightedCost = prevCost;
+    let isAveraged = false;
+    if (unitCost > 0) {
+      if (prevStock > 0 && prevCost > 0) {
+        const basis = isGramsBasis ? (prevGrams + totalGramsAdded) : (prevStock + quantity);
+        weightedCost = basis > 0 ? Math.round((prevTotalValue + addedTotalCost) / basis) : Math.round(unitCost);
+        isAveraged = true;
+      } else {
+        weightedCost = Math.round(unitCost);
+      }
+    }
+
+    return {
+      totalGramsAdded,
+      addedTotalCost,
+      prevStock,
+      prevCost,
+      prevGrams,
+      prevTotalValue,
+      newStock,
+      newTotalGrams,
+      newPieceWeight,
+      weightedCost,
+      isAveraged,
+      unitSuffix
+    };
+  }
+
   updatePurchaseCalculations() {
     const measureSelect = document.getElementById('po-measure-type');
-    const isPesaje = (measureSelect?.value || 'Pesaje') === 'Pesaje';
+    const measureType = measureSelect?.value || 'Pesaje';
+    const isPesaje = measureType === 'Pesaje';
 
     const quantity = this.parseCleanNumber(document.getElementById('po-quantity')?.value, true) || 0;
     const unitCost = this.parseCleanNumber(document.getElementById('po-unit-cost')?.value) || 0;
@@ -4886,19 +4960,28 @@ class NexusApp {
     const catSelect = document.getElementById('po-category-select');
     const catId = catSelect?.value;
     const catObj = (this.data.categories || []).find(c => c.id === catId);
-    const isExtras = catObj && (catObj.type === 'extras' || catObj.isExtra);
+    const isExtras = !!(catObj && (catObj.type === 'extras' || catObj.isExtra));
 
-    let totalGrams = 0;
-    if (isPesaje) {
-      totalGrams = quantity;
-    } else {
-      totalGrams = (!isExtras && pieceGrams > 0) ? Math.round(quantity * pieceGrams * 100) / 100 : 0;
-    }
+    const prodName = (document.getElementById('po-product-name')?.value || '').trim();
+    const prodSku = (document.getElementById('po-product-sku')?.value || '').trim();
+    const prodId = (document.getElementById('po-product-id')?.value || '').trim();
+    const existingProd = (prodSku || prodId || prodName)
+      ? this.findPurchaseTargetProduct({ prodSku, prodId, prodName })
+      : null;
 
-    const totalCost = totalGrams > 0 ? Math.round(totalGrams * unitCost) : Math.round(quantity * unitCost);
+    const calc = this.calculateWeightedPurchaseCost(existingProd, {
+      quantity,
+      unitCost,
+      productGrams: pieceGrams,
+      isPesaje,
+      isExtras
+    });
+    const totalGrams = calc.totalGramsAdded;
+    const totalCost = calc.addedTotalCost;
 
     const totalPreview = document.getElementById('po-preview-total');
     const gramsPreview = document.getElementById('po-preview-grams');
+    const weightedPreview = document.getElementById('po-weighted-cost-preview');
 
     if (totalPreview) {
       let formulaText = '';
@@ -4916,6 +4999,22 @@ class NexusApp {
         gramsPreview.textContent = (!isExtras && pieceGrams > 0)
           ? `${this.formatNumberWithCommas(totalGrams, true)} g (${this.formatNumberWithCommas(quantity)} u.)`
           : `${this.formatNumberWithCommas(quantity)} u.`;
+      }
+    }
+    if (weightedPreview) {
+      const existingMeasure = existingProd ? (existingProd.measureType || 'Pesaje') : measureType;
+      if (existingProd && (Number(existingProd.stock) || 0) > 0 && existingMeasure !== measureType) {
+        weightedPreview.style.display = 'block';
+        weightedPreview.innerHTML = `<span style="color:#B45309;">⚠️ "${this.escapeHtml(existingProd.name)}" está en <b>${this.escapeHtml(existingMeasure)}</b>; cambia el Tipo de Medida o usa un SKU nuevo.</span>`;
+      } else if (calc.isAveraged && quantity > 0 && unitCost > 0) {
+        const prevQtyLabel = calc.prevGrams > 0
+          ? `${this.formatNumberWithCommas(calc.prevGrams, true)} g`
+          : `${this.formatNumberWithCommas(calc.prevStock, true)} u.`;
+        weightedPreview.style.display = 'block';
+        weightedPreview.innerHTML = `📊 <b>Costo Promedio Ponderado</b> para <i>${this.escapeHtml(existingProd.name)}</i>: tenía ${prevQtyLabel} a ${this.formatCurrency(calc.prevCost)}${calc.unitSuffix} → Nuevo costo: <b style="color:#047857;">${this.formatCurrency(calc.weightedCost)}${calc.unitSuffix}</b>`;
+      } else {
+        weightedPreview.style.display = 'none';
+        weightedPreview.innerHTML = '';
       }
     }
   }
@@ -7074,6 +7173,10 @@ class NexusApp {
         targetProd.stock = Math.round(Math.max(0, currentStock - qtyToRevert) * 10000) / 10000;
         if (po.previousProductCost !== undefined && Number(po.previousProductCost) > 0) {
           targetProd.cost = Number(po.previousProductCost);
+        }
+        if (po.previousProductPieceWeight !== undefined && Number(po.previousProductPieceWeight) > 0) {
+          targetProd.pieceWeight = Number(po.previousProductPieceWeight);
+          targetProd.weight = Number(po.previousProductPieceWeight);
         }
         const minStock = targetProd.minStock !== undefined ? targetProd.minStock : 1;
         targetProd.status = targetProd.stock > minStock ? 'active' : (targetProd.stock > 0 ? 'low_stock' : 'out_of_stock');
