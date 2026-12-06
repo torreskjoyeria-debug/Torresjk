@@ -4171,6 +4171,12 @@ class NexusApp {
               this.showToast(`El producto existente "${targetProd.name}" (SKU: ${targetProd.sku || targetProd.id}) está configurado en ${existingMeasure}. No se pueden mezclar ${existingMeasure} con ${measureType}. Cambia el Tipo de Medida o ingresa un SKU nuevo.`, 'warning');
               return;
             }
+            const existingIsExtras = this.isProductExtras(targetProd);
+            if (existingIsExtras !== isExtras) {
+              const targetKind = existingIsExtras ? 'Extras / Sin Gramaje' : 'Metal / Joyería con Gramaje';
+              this.showToast(`El producto existente "${targetProd.name}" (SKU: ${targetProd.sku || targetProd.id}) pertenece a ${targetKind}. Selecciona la categoría correcta o usa un SKU nuevo.`, 'warning');
+              return;
+            }
           }
 
           const isNewProd = !targetProd;
@@ -4404,6 +4410,7 @@ class NexusApp {
 
           poForm.reset();
           this.onPurchasePaymentStatusChange();
+          this.updatePurchaseCalculations();
           this.closeModal('purchase-modal');
 
           const unitLabel = isUnidades ? 'u.' : (targetProd.weightUnit || 'g');
@@ -4913,7 +4920,7 @@ class NexusApp {
       ? (parseFloat(String(targetProd.pieceWeight !== undefined ? targetProd.pieceWeight : (targetProd.weight || 0)).replace(',', '.')) || 0)
       : 0;
     if (isUnidades && !isExtras && productGrams > 0) {
-      if (prevStock > 0 && prevGrams > 0 && newStock > 0) {
+      if (prevStock > 0 && newStock > 0) {
         newPieceWeight = Math.round(((prevGrams + totalGramsAdded) / newStock) * 1000) / 1000;
       } else {
         newPieceWeight = productGrams;
@@ -4948,6 +4955,72 @@ class NexusApp {
     };
   }
 
+  /**
+   * Indica si un producto pertenece a una categoría tipo Extras (sin gramaje de metal).
+   */
+  isProductExtras(prod) {
+    if (!prod) return false;
+    if (prod.isExtra) return true;
+    const cat = this.findMatchingCategory ? this.findMatchingCategory(prod.category, prod.categoryName) : null;
+    return !!(cat && (cat.type === 'extras' || cat.isExtra));
+  }
+
+  /**
+   * Revierte stock, costo promedio ponderado y peso unitario al eliminar una orden de compra.
+   * Si se elimina la última orden aplicada al producto, restaura exactamente previousProductCost/PieceWeight;
+   * si hubo compras posteriores encima, descuenta matemáticamente el valor del lote eliminado del total actual.
+   */
+  revertPurchaseOrderProduct(targetProd, po, qtyToRevert) {
+    if (!targetProd || qtyToRevert <= 0) return;
+    const isPesaje = (targetProd.measureType || 'Pesaje') === 'Pesaje';
+    const currentStock = this.parseCleanNumber(targetProd.stock, true) || 0;
+    const prevGrams = Math.max(0, this.getGramsFromProduct(targetProd) || 0);
+    const prevTotalVal = this.getProductTotalCost(targetProd) || 0;
+    const currentCost = parseFloat(String(targetProd.cost || 0).replace(',', '.')) || 0;
+
+    const newStock = Math.round(Math.max(0, currentStock - qtyToRevert) * 10000) / 10000;
+    targetProd.stock = newStock;
+
+    const hasNewerPO = (this.data?.purchases || []).some(other =>
+      other &&
+      other.id !== po.id &&
+      (other.productId === targetProd.id || (po.productSku && other.productSku === po.productSku)) &&
+      (Number(other.timestamp) || 0) > (Number(po.timestamp) || 0)
+    );
+    const isLatestCostMatch = !hasNewerPO && po.weightedProductCost !== undefined && currentCost === Number(po.weightedProductCost);
+    if (newStock <= 0 || isLatestCostMatch) {
+      if (po.previousProductCost !== undefined && Number(po.previousProductCost) > 0) {
+        targetProd.cost = Number(po.previousProductCost);
+      }
+      if (po.previousProductPieceWeight !== undefined && Number(po.previousProductPieceWeight) > 0) {
+        targetProd.pieceWeight = Number(po.previousProductPieceWeight);
+        targetProd.weight = Number(po.previousProductPieceWeight);
+      }
+    } else {
+      const poTotal = Number(po.total) || 0;
+      const poGrams = Number(po.totalGrams) || 0;
+      const remTotalVal = prevTotalVal - poTotal;
+      if (poGrams > 0 && prevGrams > poGrams && remTotalVal > 0) {
+        const remGrams = Math.round((prevGrams - poGrams) * 100) / 100;
+        targetProd.cost = remGrams > 0 ? Math.round(remTotalVal / remGrams) : currentCost;
+        if (!isPesaje && newStock > 0) {
+          const remPieceW = Math.round((remGrams / newStock) * 1000) / 1000;
+          targetProd.pieceWeight = remPieceW;
+          targetProd.weight = remPieceW;
+        }
+      } else if (remTotalVal > 0) {
+        targetProd.cost = Math.round(remTotalVal / newStock);
+      } else if (po.previousProductCost !== undefined && Number(po.previousProductCost) > 0) {
+        targetProd.cost = Number(po.previousProductCost);
+      }
+    }
+
+    const minStock = targetProd.minStock !== undefined ? targetProd.minStock : 1;
+    targetProd.status = targetProd.stock > minStock ? 'active' : (targetProd.stock > 0 ? 'low_stock' : 'out_of_stock');
+    targetProd.stockUpdatedAt = Date.now();
+    targetProd._explicitStockEdit = true;
+  }
+
   updatePurchaseCalculations() {
     const measureSelect = document.getElementById('po-measure-type');
     const measureType = measureSelect?.value || 'Pesaje';
@@ -4974,7 +5047,7 @@ class NexusApp {
       unitCost,
       productGrams: pieceGrams,
       isPesaje,
-      isExtras
+      isExtras: (existingProd && (Number(existingProd.stock) || 0) > 0) ? this.isProductExtras(existingProd) : isExtras
     });
     const totalGrams = calc.totalGramsAdded;
     const totalCost = calc.addedTotalCost;
@@ -5003,9 +5076,13 @@ class NexusApp {
     }
     if (weightedPreview) {
       const existingMeasure = existingProd ? (existingProd.measureType || 'Pesaje') : measureType;
+      const existingIsExtras = existingProd ? this.isProductExtras(existingProd) : isExtras;
       if (existingProd && (Number(existingProd.stock) || 0) > 0 && existingMeasure !== measureType) {
         weightedPreview.style.display = 'block';
         weightedPreview.innerHTML = `<span style="color:#B45309;">⚠️ "${this.escapeHtml(existingProd.name)}" está en <b>${this.escapeHtml(existingMeasure)}</b>; cambia el Tipo de Medida o usa un SKU nuevo.</span>`;
+      } else if (existingProd && (Number(existingProd.stock) || 0) > 0 && existingIsExtras !== isExtras) {
+        weightedPreview.style.display = 'block';
+        weightedPreview.innerHTML = `<span style="color:#B45309;">⚠️ "${this.escapeHtml(existingProd.name)}" pertenece a <b>${existingIsExtras ? 'Extras / Sin Gramaje' : 'Metal / Joyería con Gramaje'}</b>; verifica la categoría o usa un SKU nuevo.</span>`;
       } else if (calc.isAveraged && quantity > 0 && unitCost > 0) {
         const prevQtyLabel = calc.prevGrams > 0
           ? `${this.formatNumberWithCommas(calc.prevGrams, true)} g`
@@ -7169,19 +7246,7 @@ class NexusApp {
       const shouldRevert = confirm(`¿Deseas descontar ${qtyToRevert} ${unitLabel} de "${targetProd.name}" del inventario actual?\n\n• ACEPTAR: Sí, descontar del inventario (la mercancía no ingresó físicamente o fue devuelta al proveedor).\n• CANCELAR: No descontar, conservar el inventario actual (la joya física ya está en vitrina o fue una orden duplicada).`);
 
       if (shouldRevert) {
-        const currentStock = this.parseCleanNumber(targetProd.stock, true) || 0;
-        targetProd.stock = Math.round(Math.max(0, currentStock - qtyToRevert) * 10000) / 10000;
-        if (po.previousProductCost !== undefined && Number(po.previousProductCost) > 0) {
-          targetProd.cost = Number(po.previousProductCost);
-        }
-        if (po.previousProductPieceWeight !== undefined && Number(po.previousProductPieceWeight) > 0) {
-          targetProd.pieceWeight = Number(po.previousProductPieceWeight);
-          targetProd.weight = Number(po.previousProductPieceWeight);
-        }
-        const minStock = targetProd.minStock !== undefined ? targetProd.minStock : 1;
-        targetProd.status = targetProd.stock > minStock ? 'active' : (targetProd.stock > 0 ? 'low_stock' : 'out_of_stock');
-        targetProd.stockUpdatedAt = Date.now();
-        targetProd._explicitStockEdit = true;
+        this.revertPurchaseOrderProduct(targetProd, po, qtyToRevert);
         revertedStock = true;
       }
     }
