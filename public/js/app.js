@@ -4149,7 +4149,7 @@ class NexusApp {
             (this.data.categories || []).find(c => !c.isExtra && c.type !== 'extras') || 
             (this.data.categories || [])[0] ||
             { id: 'oronacional', name: 'Oro Nacional' };
-          const isExtras = catObj.type === 'extras' || catObj.isExtra;
+          const isExtras = !!(catObj && (catObj.type === 'extras' || catObj.isExtra));
 
           if (!isExtras && isUnidades && productGrams <= 0) {
             this.showToast('Para compras por Unidades en categorías de joyería/metal, ingresa los Gramos por pieza, o cambia el Tipo de Medida a Pesaje (Gramos).', 'warning');
