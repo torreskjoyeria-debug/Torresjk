@@ -4409,6 +4409,7 @@ class NexusApp {
           this.renderPOSProducts();
 
           poForm.reset();
+          this.hidePurchaseProductSuggestions();
           this.onPurchasePaymentStatusChange();
           this.updatePurchaseCalculations();
           this.closeModal('purchase-modal');
@@ -4739,6 +4740,7 @@ class NexusApp {
     if (dl) {
       dl.innerHTML = '';
     }
+    this.hidePurchaseProductSuggestions();
 
     const quantityInput = document.getElementById('po-quantity');
     if (quantityInput && (!quantityInput.value || Number(quantityInput.value) <= 0)) {
@@ -4853,6 +4855,160 @@ class NexusApp {
   onPurchaseProductNameInput() {
     const hiddenId = document.getElementById('po-product-id');
     if (hiddenId) hiddenId.value = '';
+    this.renderPurchaseProductSuggestions();
+    this.updatePurchaseCalculations();
+  }
+
+  /**
+   * Filtra sugerencias opcionales para el nombre de producto en la orden de compra.
+   * Nunca modifica campos ni vincula automáticamente al escribir: solo muestra coincidencias
+   * que el usuario puede elegir con un clic o ignorar para crear un producto nuevo.
+   */
+  getPurchaseProductSuggestions(query, limit = 8) {
+    const q = this.normalizeSearchStr(query);
+    if (!q) return [];
+    const products = this.data?.products || [];
+    const matches = products.filter(p => this.matchesProductSearch(p, query));
+    matches.sort((a, b) => {
+      const aName = this.normalizeSearchStr(a.name);
+      const bName = this.normalizeSearchStr(b.name);
+      const aSku = this.normalizeSearchStr(a.sku || a.id);
+      const bSku = this.normalizeSearchStr(b.sku || b.id);
+      const aScore = (aName.startsWith(q) || aSku === q) ? 2 : (aName.includes(q) ? 1 : 0);
+      const bScore = (bName.startsWith(q) || bSku === q) ? 2 : (bName.includes(q) ? 1 : 0);
+      if (bScore !== aScore) return bScore - aScore;
+      return (Number(b.stock) || 0) - (Number(a.stock) || 0);
+    });
+    return matches.slice(0, limit);
+  }
+
+  renderPurchaseProductSuggestions() {
+    const box = document.getElementById('po-product-suggestions');
+    const nameInput = document.getElementById('po-product-name');
+    if (!box || !nameInput) return;
+
+    const rawVal = (nameInput.value || '').trim();
+    const hiddenId = (document.getElementById('po-product-id')?.value || '').trim();
+    if (!rawVal) {
+      this.hidePurchaseProductSuggestions();
+      return;
+    }
+
+    // Si ya eligió explícitamente este producto exacto y no siguió editando, no reabrir el menú encima
+    if (hiddenId) {
+      const selected = (this.data?.products || []).find(p => p.id === hiddenId);
+      if (selected && this.normalizeSearchStr(selected.name) === this.normalizeSearchStr(rawVal)) {
+        this.hidePurchaseProductSuggestions();
+        return;
+      }
+    }
+
+    const matches = this.getPurchaseProductSuggestions(rawVal, 8);
+    if (matches.length === 0) {
+      this.hidePurchaseProductSuggestions();
+      return;
+    }
+
+    const header = `
+      <div style="display:flex; justify-content:space-between; align-items:center; padding:5px 10px; font-size:0.7rem; color:var(--text-muted); background:var(--canvas-bg); border-bottom:1px solid var(--border-color); position:sticky; top:0;">
+        <span>💡 Sugerencias existentes (opcional — clic para cargar)</span>
+        <button type="button" onmousedown="event.preventDefault()" onclick="app.hidePurchaseProductSuggestions()" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-weight:700; padding:0 4px;" title="Cerrar sugerencias">&times;</button>
+      </div>
+    `;
+
+    const rows = matches.map(p => {
+      const isPesaje = (p.measureType || 'Pesaje') === 'Pesaje';
+      const unitLabel = isPesaje ? (p.weightUnit || 'g') : 'u.';
+      const stockNum = parseFloat(String(p.stock || 0).replace(',', '.')) || 0;
+      const stockStr = `${this.formatNumberWithCommas(stockNum, isPesaje)} ${unitLabel}`;
+      const isExtr = this.isProductExtras(p);
+      const costNum = parseFloat(String(p.cost || 0).replace(',', '.')) || 0;
+      const costSuffix = isPesaje || (!isExtr && (Number(p.pieceWeight || p.weight) || 0) > 0) ? '/g' : '/u.';
+      const costStr = costNum > 0 ? `Costo actual: ${this.formatCurrency(costNum)}${costSuffix}` : 'Sin costo previo';
+      const skuVal = p.sku || p.id;
+      const catLabel = p.categoryName || (this.findMatchingCategory(p.category, p.categoryName)?.name) || 'General';
+
+      return `
+        <div data-pid="${this.escapeHtml(p.id)}" onmousedown="event.preventDefault()" onclick="app.selectPurchaseProductSuggestion(this.dataset.pid)" style="padding:8px 10px; cursor:pointer; border-bottom:1px solid var(--border-color); transition:background 0.12s;" onmouseover="this.style.background='var(--canvas-bg)'" onmouseout="this.style.background='transparent'">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span style="font-weight:700; font-size:0.86rem; color:var(--text-main);">${this.escapeHtml(p.name)}</span>
+            <span class="badge" style="background:rgba(99,102,241,0.12); color:var(--primary-indigo); font-family:monospace; font-size:0.72rem; font-weight:700; padding:1px 6px;">SKU: ${this.escapeHtml(skuVal)}</span>
+          </div>
+          <div style="font-size:0.73rem; color:var(--text-muted); margin-top:2px; display:flex; gap:8px; flex-wrap:wrap;">
+            <span>📁 ${this.escapeHtml(catLabel)}</span>
+            <span>📦 Stock: <b>${stockStr}</b></span>
+            <span>💵 ${costStr}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    box.innerHTML = header + rows;
+    box.style.display = 'block';
+  }
+
+  scheduleHidePurchaseProductSuggestions() {
+    clearTimeout(this._poSuggestBlurTimer);
+    this._poSuggestBlurTimer = setTimeout(() => this.hidePurchaseProductSuggestions(), 250);
+  }
+
+  hidePurchaseProductSuggestions() {
+    clearTimeout(this._poSuggestBlurTimer);
+    const box = document.getElementById('po-product-suggestions');
+    if (box) {
+      box.style.display = 'none';
+    }
+  }
+
+  /**
+   * Carga de forma explícita y segura los datos estructurales de una sugerencia elegida por el usuario.
+   * No autocompleta el costo de compra ni la cantidad para que siempre se digiten desde la factura real.
+   */
+  selectPurchaseProductSuggestion(productId) {
+    const prod = (this.data?.products || []).find(p => p && p.id === productId);
+    if (!prod) {
+      this.hidePurchaseProductSuggestions();
+      return;
+    }
+
+    const hiddenId = document.getElementById('po-product-id');
+    const nameInput = document.getElementById('po-product-name');
+    const skuInput = document.getElementById('po-product-sku');
+    const catSelect = document.getElementById('po-category-select');
+    const measureSelect = document.getElementById('po-measure-type');
+    const gramsInput = document.getElementById('po-product-grams');
+    const catInfo = document.getElementById('po-preview-cat-info');
+
+    if (hiddenId) hiddenId.value = prod.id;
+    if (nameInput) nameInput.value = prod.name || '';
+    if (skuInput) skuInput.value = prod.sku || prod.id || '';
+
+    const matchedCat = this.findMatchingCategory ? this.findMatchingCategory(prod.category, prod.categoryName) : null;
+    const catIdToSelect = matchedCat ? matchedCat.id : prod.category;
+    if (catSelect && catIdToSelect) {
+      const hasOption = Array.from(catSelect.options || []).some(o => o.value === catIdToSelect);
+      if (hasOption) catSelect.value = catIdToSelect;
+    }
+
+    const isUnidades = (prod.measureType || 'Pesaje') === 'Unidades';
+    if (measureSelect) {
+      measureSelect.value = isUnidades ? 'Unidades' : 'Pesaje';
+    }
+
+    this.onPurchaseMeasureTypeChange();
+
+    if (gramsInput && isUnidades && !this.isProductExtras(prod)) {
+      const pWeight = parseFloat(String(prod.pieceWeight !== undefined && prod.pieceWeight !== null ? prod.pieceWeight : (prod.weight || 0)).replace(',', '.')) || 0;
+      if (pWeight > 0) {
+        gramsInput.value = this.formatNumberWithCommas(pWeight, true);
+      }
+    }
+
+    if (catInfo) {
+      catInfo.textContent = `Categoría: ${matchedCat?.name || prod.categoryName || prod.category || 'General'}`;
+    }
+
+    this.hidePurchaseProductSuggestions();
     this.updatePurchaseCalculations();
   }
 
